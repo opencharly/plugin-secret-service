@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/godbus/dbus/v5"
@@ -88,6 +89,44 @@ func (k keyring) Write(ctx context.Context, name string, value []byte) error {
 	})
 }
 
+// Names answers the name of every item of charly's, whether it is locked or not.
+func (k keyring) Names(ctx context.Context) (names []string, err error) {
+	err = k.open(ctx, func(s session) error {
+		open, locked, err := s.search(map[string]string{"application": "charly"})
+		if err != nil {
+			return err
+		}
+		for _, path := range append(open, locked...) {
+			var with map[string]string
+			if err := s.call(path, "org.freedesktop.DBus.Properties.Get", []any{strings.TrimSuffix(item, "."), "Attributes"}, &with); err != nil {
+				return err
+			}
+			if name, named := with["name"]; named {
+				names = append(names, name)
+			}
+		}
+		return nil
+	})
+	return names, err
+}
+
+// Erase deletes the secret's item.
+func (k keyring) Erase(ctx context.Context, name string) (held bool, err error) {
+	err = k.open(ctx, func(s session) error {
+		path, err := s.find(name)
+		if err != nil || path == "" {
+			return err
+		}
+		held = true
+		var asked dbus.ObjectPath
+		if err := s.call(path, item+"Delete", nil, &asked); err != nil {
+			return err
+		}
+		return s.answer(asked)
+	})
+	return held, err
+}
+
 // session is one conversation with the service, whose values travel over the user's own bus as they are.
 type session struct {
 	ctx  context.Context
@@ -121,8 +160,8 @@ func (s session) call(path dbus.ObjectPath, method string, in []any, out ...any)
 
 // find is the secret's item, unlocked, and empty when there is none.
 func (s session) find(name string) (dbus.ObjectPath, error) {
-	var open, locked []dbus.ObjectPath
-	if err := s.call(servicePath, service+"SearchItems", []any{attributes(name)}, &open, &locked); err != nil {
+	open, locked, err := s.search(attributes(name))
+	if err != nil {
 		return "", err
 	}
 	switch found := append(open, locked...); len(found) {
@@ -133,6 +172,12 @@ func (s session) find(name string) (dbus.ObjectPath, error) {
 	default:
 		return "", callerror.Errorf("conflict", "the keyring holds %d items for secret %q", len(found), name)
 	}
+}
+
+// search is every item with these attributes, among others it may have.
+func (s session) search(with map[string]string) (open, locked []dbus.ObjectPath, err error) {
+	err = s.call(servicePath, service+"SearchItems", []any{with}, &open, &locked)
+	return open, locked, err
 }
 
 // unlock unlocks an item or a collection. The service asks the user for the password where it has to.

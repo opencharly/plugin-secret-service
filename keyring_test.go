@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -118,6 +119,47 @@ func TestTheKeyringKeepsASecret(t *testing.T) {
 	})
 }
 
+// D-PROTO-20: the driver names and erases what it keeps for charly, and never an item of another program.
+func TestTheKeyringNamesAndErasesCharlysOnly(t *testing.T) {
+	k := live(t)
+	names := func(want ...string) {
+		t.Helper()
+		got, err := k.Names(t.Context())
+		slices.Sort(got)
+		if err != nil || !slices.Equal(got, want) {
+			t.Errorf("names %v, %v, want %v", got, err, want)
+		}
+	}
+	names()
+	for _, name := range []string{"openai-key", "github-token"} {
+		if err := k.Write(t.Context(), name, []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other := map[string]string{"application": "mail", "name": "openai-key"}
+	in(t, k, func(s session) error {
+		var path, asked dbus.ObjectPath
+		return s.call(defaultCollection, collection+"CreateItem", []any{map[string]dbus.Variant{
+			item + "Label": dbus.MakeVariant("mail"), item + "Attributes": dbus.MakeVariant(other),
+		}, secret{s.path, []byte{}, []byte("theirs"), "text/plain"}, false}, &path, &asked)
+	})
+	names("github-token", "openai-key")
+	if held, err := k.Erase(t.Context(), "openai-key"); err != nil || !held {
+		t.Fatalf("erase: held %v, %v", held, err)
+	}
+	names("github-token")
+	if held, err := k.Erase(t.Context(), "openai-key"); err != nil || held {
+		t.Errorf("a second erase: held %v, %v", held, err)
+	}
+	in(t, k, func(s session) error {
+		open, locked, err := s.search(other)
+		if len(open)+len(locked) != 1 {
+			t.Errorf("the item of another program: %d open, %d locked, want one", len(open), len(locked))
+		}
+		return err
+	})
+}
+
 func TestTwoItemsForOneSecretAreAConflict(t *testing.T) {
 	k := live(t)
 	in(t, k, func(s session) error {
@@ -141,6 +183,12 @@ func TestTwoItemsForOneSecretAreAConflict(t *testing.T) {
 	if err := k.Write(t.Context(), "token", nil); err == nil || err.Error() != want {
 		t.Errorf("write: %v, want %s", err, want)
 	}
+	if held, err := k.Erase(t.Context(), "token"); err == nil || held {
+		t.Errorf("erase: held %v, %v, want %s", held, err, want)
+	}
+	if names, err := k.Names(t.Context()); err != nil || !slices.Contains(names, "token") {
+		t.Errorf("names %v, %v", names, err)
+	}
 }
 
 func TestALockedKeyringSaysSo(t *testing.T) {
@@ -161,6 +209,12 @@ func TestALockedKeyringSaysSo(t *testing.T) {
 	}
 	if err := k.Write(t.Context(), "other", []byte("x")); err == nil {
 		t.Error("wrote to a locked keyring")
+	}
+	if _, err := k.Erase(t.Context(), "token"); err == nil {
+		t.Error("erased from a locked keyring")
+	}
+	if names, err := k.Names(t.Context()); err != nil || !slices.Equal(names, []string{"token"}) {
+		t.Errorf("names of a locked keyring: %v, %v", names, err)
 	}
 }
 

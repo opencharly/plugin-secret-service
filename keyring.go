@@ -1,0 +1,179 @@
+package secretservice
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"unicode/utf8"
+
+	"github.com/godbus/dbus/v5"
+
+	"github.com/opencharly/spec/callerror"
+)
+
+// The names of the Secret Service API (https://specifications.freedesktop.org/secret-service-spec/latest/).
+const (
+	serviceName       = "org.freedesktop.secrets"
+	servicePath       = dbus.ObjectPath("/org/freedesktop/secrets")
+	defaultCollection = dbus.ObjectPath("/org/freedesktop/secrets/aliases/default")
+	noObject          = dbus.ObjectPath("/")
+
+	service    = "org.freedesktop.Secret.Service."
+	collection = "org.freedesktop.Secret.Collection."
+	item       = "org.freedesktop.Secret.Item."
+	prompt     = "org.freedesktop.Secret.Prompt"
+)
+
+// keyring is the Secret Service on the message bus at this address. A secret is the one item, of any
+// collection, with the attributes `application: charly` and `name: <its name>`.
+type keyring struct{ bus string }
+
+func attributes(name string) map[string]string {
+	return map[string]string{"application": "charly", "name": name}
+}
+
+// secret is the API's structure of a value on its way over the bus.
+type secret struct {
+	Session     dbus.ObjectPath
+	Parameters  []byte
+	Value       []byte
+	ContentType string
+}
+
+// Read answers the value of the secret's item.
+func (k keyring) Read(ctx context.Context, name string) (value []byte, held bool, err error) {
+	err = k.open(ctx, func(s session) error {
+		path, err := s.find(name)
+		if err != nil || path == "" {
+			return err
+		}
+		var found secret
+		if err := s.call(path, item+"GetSecret", []any{s.path}, &found); err != nil {
+			return err
+		}
+		value, held = found.Value, true
+		return nil
+	})
+	return value, held, err
+}
+
+// Write gives the secret's item the value, and creates it in the default collection when there is none.
+func (k keyring) Write(ctx context.Context, name string, value []byte) error {
+	return k.open(ctx, func(s session) error {
+		path, err := s.find(name)
+		if err != nil {
+			return err
+		}
+		// Keyring programs show a text as the item's password, and anything else as an attachment.
+		kind := "application/octet-stream"
+		if utf8.Valid(value) {
+			kind = "text/plain"
+		}
+		held := secret{Session: s.path, Parameters: []byte{}, Value: value, ContentType: kind}
+		if path != "" {
+			return s.call(path, item+"SetSecret", []any{held})
+		}
+		if err := s.unlock(defaultCollection); err != nil {
+			return err
+		}
+		properties := map[string]dbus.Variant{
+			item + "Label":      dbus.MakeVariant("charly: " + name),
+			item + "Attributes": dbus.MakeVariant(attributes(name)),
+		}
+		var asked dbus.ObjectPath
+		if err := s.call(defaultCollection, collection+"CreateItem", []any{properties, held, true}, &path, &asked); err != nil {
+			return err
+		}
+		return s.answer(asked)
+	})
+}
+
+// session is one conversation with the service, whose values travel over the user's own bus as they are.
+type session struct {
+	ctx  context.Context
+	conn *dbus.Conn
+	path dbus.ObjectPath
+}
+
+// open has use talk to the service on a connection of its own, which ends the session when it closes.
+func (k keyring) open(ctx context.Context, use func(session) error) (err error) {
+	conn, err := dbus.Connect(k.bus, dbus.WithContext(ctx))
+	if err != nil {
+		return fmt.Errorf("the session bus %s: %w", k.bus, err)
+	}
+	defer func() { err = errors.Join(err, conn.Close()) }()
+	s := session{ctx: ctx, conn: conn}
+	var algorithm dbus.Variant
+	if err := s.call(servicePath, service+"OpenSession", []any{"plain", dbus.MakeVariant("")}, &algorithm, &s.path); err != nil {
+		return err
+	}
+	return use(s)
+}
+
+// call calls one method of the service and stores what it returns.
+func (s session) call(path dbus.ObjectPath, method string, in []any, out ...any) error {
+	err := s.conn.Object(serviceName, path).CallWithContext(s.ctx, method, 0, in...).Store(out...)
+	if err != nil {
+		return fmt.Errorf("the keyring: %s: %w", method, err)
+	}
+	return nil
+}
+
+// find is the secret's item, unlocked, and empty when there is none.
+func (s session) find(name string) (dbus.ObjectPath, error) {
+	var open, locked []dbus.ObjectPath
+	if err := s.call(servicePath, service+"SearchItems", []any{attributes(name)}, &open, &locked); err != nil {
+		return "", err
+	}
+	switch found := append(open, locked...); len(found) {
+	case 0:
+		return "", nil
+	case 1:
+		return found[0], s.unlock(found[0])
+	default:
+		return "", callerror.Errorf("conflict", "the keyring holds %d items for secret %q", len(found), name)
+	}
+}
+
+// unlock unlocks an item or a collection. The service asks the user for the password where it has to.
+func (s session) unlock(path dbus.ObjectPath) error {
+	var unlocked []dbus.ObjectPath
+	var asked dbus.ObjectPath
+	if err := s.call(servicePath, service+"Unlock", []any{[]dbus.ObjectPath{path}}, &unlocked, &asked); err != nil {
+		return err
+	}
+	return s.answer(asked)
+}
+
+// answer has the service show the prompt it asked for, if any, and waits until the user answered it.
+func (s session) answer(asked dbus.ObjectPath) error {
+	if asked == noObject {
+		return nil
+	}
+	match := []dbus.MatchOption{dbus.WithMatchObjectPath(asked), dbus.WithMatchInterface(prompt), dbus.WithMatchMember("Completed")}
+	if err := s.conn.AddMatchSignalContext(s.ctx, match...); err != nil {
+		return fmt.Errorf("the keyring's prompt: %w", err)
+	}
+	completed := make(chan *dbus.Signal, 1)
+	s.conn.Signal(completed)
+	if err := s.call(asked, prompt+".Prompt", []any{""}); err != nil {
+		return err
+	}
+	select {
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	case signal, ok := <-completed:
+		if !ok {
+			return errors.New("the keyring's prompt: the session bus closed the connection")
+		}
+		var dismissed bool
+		var result dbus.Variant
+		if err := dbus.Store(signal.Body, &dismissed, &result); err != nil {
+			return fmt.Errorf("the keyring's prompt: %w", err)
+		}
+		if dismissed {
+			return errors.New("the keyring is locked, and its prompt was not answered")
+		}
+		return nil
+	}
+}

@@ -7,7 +7,7 @@ replace github.com/opencharly/sdk => ../../hop-secret-methods/sdk
 require (
 	github.com/godbus/dbus/v5 v5.2.4
 	github.com/opencharly/sdk v0.2026357.242
-	github.com/opencharly/spec v0.2026361.240
+	github.com/opencharly/spec v0.2026361.404
 	google.golang.org/grpc v1.86.0
 )
 

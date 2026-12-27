@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"io"
 	"os"
 	"os/exec"
@@ -14,6 +15,11 @@ import (
 	"time"
 
 	"github.com/godbus/dbus/v5"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/opencharly/spec/callerror"
+	"github.com/opencharly/spec/spec"
 )
 
 // busConfig is a session bus that starts no service itself, so nothing but the test's keyring answers on it.
@@ -90,22 +96,51 @@ func in(t *testing.T, k keyring, use func(session) error) {
 	}
 }
 
+// store writes the secret, and value is what read answers: the value, or the error.
+func store(t *testing.T, k keyring, name string, value []byte) error {
+	t.Helper()
+	return k.write(t.Context(), spec.SecretWrite{Name: spec.Name(name), Value: spec.Base64(base64.StdEncoding.EncodeToString(value))})
+}
+
+func value(t *testing.T, k keyring, name string) ([]byte, error) {
+	t.Helper()
+	held, err := k.read(t.Context(), spec.SecretKey{Name: spec.Name(name)})
+	if err != nil {
+		return nil, err
+	}
+	return base64.StdEncoding.DecodeString(string(held.Value))
+}
+
+func names(t *testing.T, k keyring, want ...spec.Name) {
+	t.Helper()
+	got, err := k.enumerate(t.Context(), spec.EnumerateInput{})
+	if err != nil || got.Name == nil || !slices.Equal(got.Name, want) {
+		t.Errorf("names %v, %v, want %v", got.Name, err, want)
+	}
+}
+
+// fails says whether err has the code and names what it is about.
+func fails(t *testing.T, what string, err error, code codes.Code, about string) {
+	t.Helper()
+	if status.Code(callerror.Answer(err)) != code || !strings.Contains(err.Error(), about) {
+		t.Errorf("%s: %v, want %s about %q", what, err, code, about)
+	}
+}
+
 func TestTheKeyringKeepsASecret(t *testing.T) {
 	k := live(t)
-	if value, held, err := k.Read(t.Context(), "openai-key"); err != nil || held {
-		t.Fatalf("a secret nobody stored: %q, held %v, %v", value, held, err)
-	}
-	for _, value := range [][]byte{[]byte("first"), []byte("second\n"), {0, 0xff, 1}, {}} {
-		if err := k.Write(t.Context(), "openai-key", value); err != nil {
-			t.Fatalf("write %q: %v", value, err)
+	_, err := value(t, k, "openai-key")
+	fails(t, "a secret nobody stored", err, codes.NotFound, "openai-key")
+	for _, want := range [][]byte{[]byte("first"), []byte("second\n"), {0, 0xff, 1}, {}} {
+		if err := store(t, k, "openai-key", want); err != nil {
+			t.Fatalf("write %q: %v", want, err)
 		}
-		if got, held, err := k.Read(t.Context(), "openai-key"); err != nil || !held || !bytes.Equal(got, value) {
-			t.Errorf("read %q, held %v, %v, want %q", got, held, err, value)
+		if got, err := value(t, k, "openai-key"); err != nil || !bytes.Equal(got, want) {
+			t.Errorf("read %q, %v, want %q", got, err, want)
 		}
 	}
-	if value, held, err := k.Read(t.Context(), "openai"); err != nil || held {
-		t.Errorf("another secret: %q, held %v, %v", value, held, err)
-	}
+	_, err = value(t, k, "openai")
+	fails(t, "another secret", err, codes.NotFound, "openai")
 	in(t, k, func(s session) error {
 		path, err := s.find("openai-key") // it fails if a write added a second item
 		if err != nil {
@@ -119,38 +154,38 @@ func TestTheKeyringKeepsASecret(t *testing.T) {
 	})
 }
 
-// D-PROTO-20: the driver names and erases what it keeps for charly, and never an item of another program.
-func TestTheKeyringNamesAndErasesCharlysOnly(t *testing.T) {
-	k := live(t)
-	names := func(want ...string) {
-		t.Helper()
-		got, err := k.Names(t.Context())
-		slices.Sort(got)
-		if err != nil || !slices.Equal(got, want) {
-			t.Errorf("names %v, %v, want %v", got, err, want)
-		}
-	}
-	names()
-	for _, name := range []string{"openai-key", "github-token"} {
-		if err := k.Write(t.Context(), name, []byte("x")); err != nil {
-			t.Fatal(err)
-		}
-	}
-	other := map[string]string{"application": "mail", "name": "openai-key"}
+// add creates an item of another program, or one more of charly's, with these attributes.
+func add(t *testing.T, k keyring, with map[string]string) {
+	t.Helper()
 	in(t, k, func(s session) error {
 		var path, asked dbus.ObjectPath
 		return s.call(defaultCollection, collection+"CreateItem", []any{map[string]dbus.Variant{
-			item + "Label": dbus.MakeVariant("mail"), item + "Attributes": dbus.MakeVariant(other),
+			item + "Label": dbus.MakeVariant("theirs"), item + "Attributes": dbus.MakeVariant(with),
 		}, secret{s.path, []byte{}, []byte("theirs"), "text/plain"}, false}, &path, &asked)
 	})
-	names("github-token", "openai-key")
-	if held, err := k.Erase(t.Context(), "openai-key"); err != nil || !held {
-		t.Fatalf("erase: held %v, %v", held, err)
+}
+
+// D-PROTO-20: the driver names and erases what it keeps for charly, and never an item of another program.
+func TestTheKeyringNamesAndErasesCharlysOnly(t *testing.T) {
+	k := live(t)
+	names(t, k)
+	other := map[string]string{"application": "mail", "name": "openai-key"}
+	add(t, k, other)
+	_, err := value(t, k, "openai-key")
+	fails(t, "read the item of another program", err, codes.NotFound, "openai-key")
+	fails(t, "erase the item of another program", k.erase(t.Context(), spec.SecretKey{Name: "openai-key"}), codes.NotFound, "openai-key")
+	for _, name := range []string{"openai-key", "github-token"} {
+		if err := store(t, k, name, []byte("x")); err != nil {
+			t.Fatal(err)
+		}
 	}
-	names("github-token")
-	if held, err := k.Erase(t.Context(), "openai-key"); err != nil || held {
-		t.Errorf("a second erase: held %v, %v", held, err)
+	add(t, k, map[string]string{"application": "charly", "name": "No Name Of A Secret"})
+	names(t, k, "github-token", "openai-key")
+	if err := k.erase(t.Context(), spec.SecretKey{Name: "openai-key"}); err != nil {
+		t.Fatal(err)
 	}
+	names(t, k, "github-token")
+	fails(t, "a second erase", k.erase(t.Context(), spec.SecretKey{Name: "openai-key"}), codes.NotFound, "openai-key")
 	in(t, k, func(s session) error {
 		open, locked, err := s.search(other)
 		if len(open)+len(locked) != 1 {
@@ -162,38 +197,23 @@ func TestTheKeyringNamesAndErasesCharlysOnly(t *testing.T) {
 
 func TestTwoItemsForOneSecretAreAConflict(t *testing.T) {
 	k := live(t)
-	in(t, k, func(s session) error {
-		for _, extra := range []string{"a", "b"} {
-			with := attributes("token")
-			with["by"] = extra
-			var path, asked dbus.ObjectPath
-			err := s.call(defaultCollection, collection+"CreateItem", []any{map[string]dbus.Variant{
-				item + "Label": dbus.MakeVariant(extra), item + "Attributes": dbus.MakeVariant(with),
-			}, secret{s.path, []byte{}, []byte(extra), "text/plain"}, false}, &path, &asked)
-			if err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	want := `conflict: the keyring holds 2 items for secret "token"`
-	if value, _, err := k.Read(t.Context(), "token"); err == nil || err.Error() != want {
-		t.Errorf("read %q, %v, want %s", value, err, want)
+	for _, extra := range []string{"a", "b"} {
+		with := attributes("token")
+		with["by"] = extra
+		add(t, k, with)
 	}
-	if err := k.Write(t.Context(), "token", nil); err == nil || err.Error() != want {
-		t.Errorf("write: %v, want %s", err, want)
-	}
-	if held, err := k.Erase(t.Context(), "token"); err == nil || held {
-		t.Errorf("erase: held %v, %v, want %s", held, err, want)
-	}
-	if names, err := k.Names(t.Context()); err != nil || !slices.Contains(names, "token") {
-		t.Errorf("names %v, %v", names, err)
-	}
+	const about = `the keyring holds 2 items for secret "token"`
+	_, err := value(t, k, "token")
+	fails(t, "read", err, codes.Aborted, about)
+	fails(t, "write", store(t, k, "token", nil), codes.Aborted, about)
+	fails(t, "erase", k.erase(t.Context(), spec.SecretKey{Name: "token"}), codes.Aborted, about)
+	names(t, k, "token")
 }
 
+// D-PROTO-20: a locked backend is `unavailable`. The names are no secret of the keyring, so it gives them all.
 func TestALockedKeyringSaysSo(t *testing.T) {
 	k := live(t)
-	if err := k.Write(t.Context(), "token", []byte("hunter2")); err != nil {
+	if err := store(t, k, "token", []byte("hunter2")); err != nil {
 		t.Fatal(err)
 	}
 	in(t, k, func(s session) error {
@@ -202,34 +222,25 @@ func TestALockedKeyringSaysSo(t *testing.T) {
 		return s.call(servicePath, service+"Lock", []any{[]dbus.ObjectPath{defaultCollection}}, &locked, &asked)
 	})
 	// The test's session has no program that could show the prompt.
-	if value, held, err := k.Read(t.Context(), "token"); err == nil || held {
-		t.Errorf("read %q from a locked keyring", value)
-	} else {
-		t.Log(err)
-	}
-	if err := k.Write(t.Context(), "other", []byte("x")); err == nil {
-		t.Error("wrote to a locked keyring")
-	}
-	if _, err := k.Erase(t.Context(), "token"); err == nil {
-		t.Error("erased from a locked keyring")
-	}
-	if names, err := k.Names(t.Context()); err != nil || !slices.Equal(names, []string{"token"}) {
-		t.Errorf("names of a locked keyring: %v, %v", names, err)
-	}
+	_, err := value(t, k, "token")
+	fails(t, "read", err, codes.Unavailable, "")
+	fails(t, "write", store(t, k, "other", []byte("x")), codes.Unavailable, "")
+	fails(t, "erase", k.erase(t.Context(), spec.SecretKey{Name: "token"}), codes.Unavailable, "")
+	names(t, k, "token")
 }
 
 func TestACallEndsWithItsContext(t *testing.T) {
 	k := live(t)
 	ended, end := context.WithCancel(t.Context())
 	end()
-	if _, _, err := k.Read(ended, "token"); err == nil {
-		t.Error("a call whose context has ended was answered")
-	}
+	_, err := k.read(ended, spec.SecretKey{Name: "token"})
+	fails(t, "a call whose context has ended", err, codes.Canceled, "")
 }
 
 func TestWithoutABusTheDriverNamesIt(t *testing.T) {
 	k := keyring{bus: "unix:path=" + filepath.Join(t.TempDir(), "bus")}
-	if _, _, err := k.Read(t.Context(), "token"); err == nil || !strings.Contains(err.Error(), "the session bus "+k.bus) {
-		t.Errorf("read: %v", err)
-	}
+	_, err := value(t, k, "token")
+	fails(t, "read", err, codes.Unavailable, "the session bus "+k.bus)
+	_, err = k.enumerate(t.Context(), spec.EnumerateInput{})
+	fails(t, "enumerate", err, codes.Unavailable, "the session bus "+k.bus)
 }

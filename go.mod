@@ -2,12 +2,13 @@ module github.com/opencharly/plugin-secret-service
 
 go 1.27.5
 
-replace github.com/opencharly/sdk => ../sdk
+replace github.com/opencharly/sdk => ../../hop-secret-methods/sdk
 
 require (
 	github.com/godbus/dbus/v5 v5.2.4
 	github.com/opencharly/sdk v0.2026357.242
-	github.com/opencharly/spec v0.2026357.157
+	github.com/opencharly/spec v0.2026361.240
+	google.golang.org/grpc v1.86.0
 )
 
 require (
@@ -33,6 +34,5 @@ require (
 	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261208174415-ec42e8b014cb // indirect
-	google.golang.org/grpc v1.86.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )

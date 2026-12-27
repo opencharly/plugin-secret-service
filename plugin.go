@@ -16,6 +16,7 @@ import (
 // NewServer is the plugin's method-table server. A plugin has no environment (D-PROTO-2), so the session bus
 // is the one systemd opens for the user at its fixed place, for the built-in copy too.
 func NewServer() pb.CharlyServer {
-	return sdk.NewSecretServer("github.com/opencharly/plugin-secret-service", "secret_service",
-		keyring{bus: fmt.Sprintf("unix:path=/run/user/%d/bus", os.Getuid())})
+	k := keyring{bus: fmt.Sprintf("unix:path=/run/user/%d/bus", os.Getuid())}
+	return sdk.NewDriverServer("github.com/opencharly/plugin-secret-service", "secret_service",
+		sdk.DriverMethods{Read: k.read, Write: k.write, Enumerate: k.enumerate, Erase: k.erase})
 }

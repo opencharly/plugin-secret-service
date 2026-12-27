@@ -2,14 +2,18 @@ package secretservice
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/godbus/dbus/v5"
 
 	"github.com/opencharly/spec/callerror"
+	"github.com/opencharly/spec/climodel"
+	"github.com/opencharly/spec/spec"
 )
 
 // The names of the Secret Service API (https://specifications.freedesktop.org/secret-service-spec/latest/).
@@ -29,8 +33,8 @@ const (
 // collection, with the attributes `application: charly` and `name: <its name>`.
 type keyring struct{ bus string }
 
-func attributes(name string) map[string]string {
-	return map[string]string{"application": "charly", "name": name}
+func attributes(name spec.Name) map[string]string {
+	return map[string]string{"application": "charly", "name": string(name)}
 }
 
 // secret is the API's structure of a value on its way over the bus.
@@ -41,27 +45,28 @@ type secret struct {
 	ContentType string
 }
 
-// Read answers the value of the secret's item.
-func (k keyring) Read(ctx context.Context, name string) (value []byte, held bool, err error) {
+func (k keyring) read(ctx context.Context, in spec.SecretKey) (value spec.SecretValue, err error) {
 	err = k.open(ctx, func(s session) error {
-		path, err := s.find(name)
-		if err != nil || path == "" {
+		path, err := s.held(in.Name)
+		if err != nil {
 			return err
 		}
 		var found secret
-		if err := s.call(path, item+"GetSecret", []any{s.path}, &found); err != nil {
-			return err
-		}
-		value, held = found.Value, true
-		return nil
+		err = s.call(path, item+"GetSecret", []any{s.path}, &found)
+		value.Value = spec.Base64(base64.StdEncoding.EncodeToString(found.Value))
+		return err
 	})
-	return value, held, err
+	return value, err
 }
 
-// Write gives the secret's item the value, and creates it in the default collection when there is none.
-func (k keyring) Write(ctx context.Context, name string, value []byte) error {
+// write gives the secret's item the value, and creates it in the default collection when there is none.
+func (k keyring) write(ctx context.Context, in spec.SecretWrite) error {
+	value, err := base64.StdEncoding.DecodeString(string(in.Value))
+	if err != nil {
+		return callerror.Errorf("invalid", "the value of secret %q is no Base64", in.Name)
+	}
 	return k.open(ctx, func(s session) error {
-		path, err := s.find(name)
+		path, err := s.find(in.Name)
 		if err != nil {
 			return err
 		}
@@ -78,8 +83,8 @@ func (k keyring) Write(ctx context.Context, name string, value []byte) error {
 			return err
 		}
 		properties := map[string]dbus.Variant{
-			item + "Label":      dbus.MakeVariant("charly: " + name),
-			item + "Attributes": dbus.MakeVariant(attributes(name)),
+			item + "Label":      dbus.MakeVariant("charly: " + string(in.Name)),
+			item + "Attributes": dbus.MakeVariant(attributes(in.Name)),
 		}
 		var asked dbus.ObjectPath
 		if err := s.call(defaultCollection, collection+"CreateItem", []any{properties, held, true}, &path, &asked); err != nil {
@@ -89,8 +94,10 @@ func (k keyring) Write(ctx context.Context, name string, value []byte) error {
 	})
 }
 
-// Names answers the name of every item of charly's, whether it is locked or not.
-func (k keyring) Names(ctx context.Context) (names []string, err error) {
+// enumerate answers the name of every item of charly's, whether it is locked or not. One whose name no request
+// could give is not charly's.
+func (k keyring) enumerate(ctx context.Context, _ spec.EnumerateInput) (list spec.NameList, err error) {
+	list.Name = []spec.Name{}
 	err = k.open(ctx, func(s session) error {
 		open, locked, err := s.search(map[string]string{"application": "charly"})
 		if err != nil {
@@ -101,30 +108,30 @@ func (k keyring) Names(ctx context.Context) (names []string, err error) {
 			if err := s.call(path, "org.freedesktop.DBus.Properties.Get", []any{strings.TrimSuffix(item, "."), "Attributes"}, &with); err != nil {
 				return err
 			}
-			if name, named := with["name"]; named {
-				names = append(names, name)
+			if climodel.ValidateGenerated("#Name", with["name"]) == nil {
+				list.Name = append(list.Name, spec.Name(with["name"]))
 			}
 		}
+		slices.Sort(list.Name)
+		list.Name = slices.Compact(list.Name)
 		return nil
 	})
-	return names, err
+	return list, err
 }
 
-// Erase deletes the secret's item.
-func (k keyring) Erase(ctx context.Context, name string) (held bool, err error) {
-	err = k.open(ctx, func(s session) error {
-		path, err := s.find(name)
-		if err != nil || path == "" {
+// erase deletes the secret's item.
+func (k keyring) erase(ctx context.Context, in spec.SecretKey) error {
+	return k.open(ctx, func(s session) error {
+		path, err := s.held(in.Name)
+		if err != nil {
 			return err
 		}
-		held = true
 		var asked dbus.ObjectPath
 		if err := s.call(path, item+"Delete", nil, &asked); err != nil {
 			return err
 		}
 		return s.answer(asked)
 	})
-	return held, err
 }
 
 // session is one conversation with the service, whose values travel over the user's own bus as they are.
@@ -134,8 +141,19 @@ type session struct {
 	path dbus.ObjectPath
 }
 
-// open has use talk to the service on a connection of its own, which ends the session when it closes.
+// open has use talk to the service on a connection of its own, which ends the session when it closes. What fails
+// there without a code of its own is `unavailable`: the keyring is locked or does not answer (D-PROTO-20).
 func (k keyring) open(ctx context.Context, use func(session) error) (err error) {
+	defer func() {
+		_, coded := errors.AsType[*callerror.Error](err)
+		switch {
+		case err == nil || coded:
+		case ctx.Err() != nil:
+			err = ctx.Err()
+		default:
+			err = callerror.Errorf("unavailable", "%s", err)
+		}
+	}()
 	conn, err := dbus.Connect(k.bus, dbus.WithContext(ctx))
 	if err != nil {
 		return fmt.Errorf("the session bus %s: %w", k.bus, err)
@@ -158,8 +176,17 @@ func (s session) call(path dbus.ObjectPath, method string, in []any, out ...any)
 	return nil
 }
 
-// find is the secret's item, unlocked, and empty when there is none.
-func (s session) find(name string) (dbus.ObjectPath, error) {
+// held is the secret's item, unlocked.
+func (s session) held(name spec.Name) (dbus.ObjectPath, error) {
+	path, err := s.find(name)
+	if err == nil && path == "" {
+		err = callerror.Errorf("not_found", "the keyring holds no secret %q", name)
+	}
+	return path, err
+}
+
+// find is held, but empty for a secret the keyring does not hold.
+func (s session) find(name spec.Name) (dbus.ObjectPath, error) {
 	open, locked, err := s.search(attributes(name))
 	if err != nil {
 		return "", err

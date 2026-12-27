@@ -19,10 +19,13 @@ secret `openai-key`:
 secret-tool store --label='charly: openai-key' application charly name openai-key
 ```
 
-- charly finds the item by its two attributes, `application` and `name`, in any keyring that the session has open.
-- One secret is one item. With two items for one name, charly uses neither and says so.
-- When the keyring is locked, it asks you for its password with its own prompt.
-- The keyring has to be on the session bus that systemd opens for you, `/run/user/<uid>/bus`.
+- charly finds the item by its two attributes, `application` and `name`, in any of your keyrings.
+- One secret is one item. With two items for one name, charly uses neither and says so: delete one of them in the
+  program that manages your keyring.
+- When the keyring is locked, the keyring asks you for its password with its own prompt. If you dismiss the prompt,
+  charly says that the keyring is locked.
+- The keyring has to be on the session bus that systemd opens for you, `/run/user/<uid>/bus`. On a machine without a
+  desktop, no keyring may be running there, and charly then says that the driver is unavailable.
 
 Full reference: https://opencharly.ai/reference/plugin/github-com-opencharly-plugin-secret-service/plugin-secret-service/
 

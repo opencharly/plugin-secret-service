@@ -2,7 +2,7 @@
 // Secret Service, the D-Bus interface of the keyrings of desktop sessions.
 //
 // Core calls NewServer in its own process for the copy its binary carries, and cmd/serve starts the
-// same server as a process of its own (D-CORE-4, D-PROTO-3).
+// same server as a process of its own.
 package secretservice
 
 import (
@@ -13,7 +13,7 @@ import (
 	pb "github.com/opencharly/spec/proto"
 )
 
-// NewServer is the plugin's method-table server. A plugin has no environment (D-PROTO-2), so the session bus
+// NewServer is the plugin's method-table server. A plugin has no environment, so the session bus
 // is the one systemd opens for the user at its fixed place, for the built-in copy too.
 func NewServer() pb.CharlyServer {
 	k := keyring{bus: fmt.Sprintf("unix:path=/run/user/%d/bus", os.Getuid())}

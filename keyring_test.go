@@ -165,7 +165,7 @@ func add(t *testing.T, k keyring, with map[string]string) {
 	})
 }
 
-// D-PROTO-20: the driver names and erases what it keeps for charly, and never an item of another program.
+// D-KEYRING-3: the driver names and erases what it keeps for charly, and never an item of another program.
 func TestTheKeyringNamesAndErasesCharlysOnly(t *testing.T) {
 	k := live(t)
 	names(t, k)
@@ -210,7 +210,7 @@ func TestTwoItemsForOneSecretAreAConflict(t *testing.T) {
 	names(t, k, "token")
 }
 
-// D-PROTO-20: a locked backend is `unavailable`. The names are no secret of the keyring, so it gives them all.
+// D-KEYRING-4: a locked backend is `unavailable`. The names are no secret of the keyring, so it gives them all.
 func TestALockedKeyringSaysSo(t *testing.T) {
 	k := live(t)
 	if err := store(t, k, "token", []byte("hunter2")); err != nil {

@@ -142,7 +142,7 @@ type session struct {
 }
 
 // open has use talk to the service on a connection of its own, which ends the session when it closes. What fails
-// there without a code of its own is `unavailable`: the keyring is locked or does not answer (D-PROTO-20).
+// there without a code of its own is `unavailable`: the keyring is locked or does not answer (D-KEYRING-4).
 func (k keyring) open(ctx context.Context, use func(session) error) (err error) {
 	defer func() {
 		_, coded := errors.AsType[*callerror.Error](err)
